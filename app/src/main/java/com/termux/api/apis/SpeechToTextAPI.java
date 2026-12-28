@@ -61,7 +61,9 @@ public class SpeechToTextAPI {
                 public void onResults(Bundle results) {
                     List<String> recognitions = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     Logger.logError(LOG_TAG, "RecognitionListener#onResults(" + recognitions + ")");
-                    queueu.addAll(recognitions);
+                    // 가장 정확한 첫 번째 최종 결과만 내보내고 끝낸다.
+                    if (recognitions != null && !recognitions.isEmpty()) queueu.add(recognitions.get(0));
+                    queueu.add(STOP_ELEMENT);
                 }
 
                 @Override
@@ -108,7 +110,7 @@ public class SpeechToTextAPI {
                 @Override
                 public void onEndOfSpeech() {
                     Logger.logError(LOG_TAG, "RecognitionListener#onEndOfSpeech()");
-                    queueu.add(STOP_ELEMENT);
+                    // 여기서 끝내지 않고 최종 결과(onResults)를 기다린다.
                 }
 
                 @Override
