@@ -1,0 +1,201 @@
+# 플립 '집 비서' 앱 만들기 (깃허브 Actions). 옆면 버튼 길게 누르기 -> 듣기 -> PC 답 -> 읽기
+name: Home Assistant App
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/assistant.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sources
+        run: |
+          mkdir -p src/home/assistant
+          cat > AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="home.assistant.flip">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <queries>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="집 비서" android:icon="@android:drawable/ic_btn_speak_now"
+                android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name="home.assistant.MainActivity" android:exported="true"
+                  android:launchMode="singleTask" android:showWhenLocked="true" android:turnScreenOn="true"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.ASSIST"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > src/home/assistant/MainActivity.java <<'EOF'
+          package home.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.InetSocketAddress;
+          import java.net.Socket;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity implements RecognitionListener {
+            private TextView view;
+            private SpeechRecognizer recognizer;
+            private TextToSpeech tts;
+            private boolean ttsReady;
+            private String pending;
+            private int turn;  // 버튼을 다시 누르면 앞 차례의 늦은 답은 버린다
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              view = new TextView(this);
+              view.setTextSize(28);
+              view.setGravity(Gravity.CENTER);
+              view.setPadding(48, 48, 48, 48);
+              setContentView(view);
+              tts = new TextToSpeech(this, status -> runOnUiThread(() -> {
+                if (status != TextToSpeech.SUCCESS) { view.setText("읽기 기능을 켜지 못했어요."); return; }
+                tts.setLanguage(Locale.KOREAN);
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                  @Override public void onStart(String id) {}
+                  @Override public void onDone(String id) { closeIfCurrent(id); }
+                  @Override public void onError(String id) { closeIfCurrent(id); }
+                });
+                ttsReady = true;
+                if (pending != null) { String p = pending; pending = null; say(p); }
+              }));
+              begin();
+            }
+
+            @Override protected void onNewIntent(Intent i) {
+              super.onNewIntent(i);
+              setIntent(i);
+              begin();
+            }
+
+            private void begin() {
+              turn++;
+              pending = null;
+              if (ttsReady) tts.stop();
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                view.setText("마이크를 허용해 주세요.");
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                return;
+              }
+              if (recognizer != null) recognizer.destroy();
+              recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+              recognizer.setRecognitionListener(this);
+              Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+              i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+              i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR");
+              view.setText("준비 중…");
+              recognizer.startListening(i);
+            }
+
+            @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+              if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) begin();
+              else view.setText("마이크가 꺼져 있어 들을 수 없어요.");
+            }
+
+            private void askPc(String heard) {
+              final int mine = turn;
+              view.setText(heard + "\n\n생각 중…");
+              new Thread(() -> {
+                String answer;
+                try (Socket s = new Socket()) {
+                  s.connect(new InetSocketAddress("127.0.0.1", 18765), 3000);
+                  s.setSoTimeout(100000);
+                  s.getOutputStream().write((heard.replace('\n', ' ') + "\n").getBytes(StandardCharsets.UTF_8));
+                  s.getOutputStream().flush();
+                  answer = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8)).readLine();
+                  if (answer == null) answer = "PC에서 답이 오지 않았어요.";
+                } catch (Exception e) {
+                  answer = "PC와 연결이 안 돼요.";
+                }
+                final String a = answer;
+                runOnUiThread(() -> { if (mine == turn) { view.setText(heard + "\n\n" + a); say(a); } });
+              }).start();
+            }
+
+            private void say(String text) {
+              if (!ttsReady) { pending = text; return; }
+              tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, String.valueOf(turn));
+            }
+
+            private void closeIfCurrent(String id) {
+              runOnUiThread(() -> { if (id.equals(String.valueOf(turn))) finish(); });
+            }
+
+            @Override public void onResults(Bundle b) {
+              ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+              if (r == null || r.isEmpty() || r.get(0).trim().isEmpty()) { fail("잘 못 들었어요."); return; }
+              askPc(r.get(0).trim());
+            }
+
+            @Override public void onError(int code) {
+              boolean quiet = code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
+              fail(quiet ? "잘 못 들었어요." : "듣기 오류 " + code + "번이에요.");
+            }
+
+            private void fail(String m) { view.setText(m); say(m); }
+
+            @Override public void onReadyForSpeech(Bundle b) { view.setText("말씀하세요"); }
+            @Override public void onBeginningOfSpeech() {}
+            @Override public void onRmsChanged(float v) {}
+            @Override public void onBufferReceived(byte[] b) {}
+            @Override public void onEndOfSpeech() {}
+            @Override public void onPartialResults(Bundle b) {}
+            @Override public void onEvent(int t, Bundle b) {}
+
+            @Override protected void onDestroy() {
+              turn++;
+              if (recognizer != null) recognizer.destroy();
+              if (tts != null) tts.shutdown();
+              super.onDestroy();
+            }
+          }
+          EOF
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | grep -E '^[0-9.]+$' | sort -V | tail -1)"
+          JAR="$ANDROID_HOME/platforms/$(ls "$ANDROID_HOME/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar"
+          mkdir -p classes dex out
+          javac --release 11 -encoding UTF-8 -cp "$JAR" -d classes src/home/assistant/MainActivity.java
+          "$BT/d8" --min-api 30 --lib "$JAR" --output dex $(find classes -name '*.class')
+          "$BT/aapt2" link -o base.apk -I "$JAR" --manifest AndroidManifest.xml --min-sdk-version 30 --target-sdk-version 34 --version-code "$GITHUB_RUN_NUMBER" --version-name "1.$GITHUB_RUN_NUMBER"
+          zip -j base.apk dex/classes.dex
+          "$BT/zipalign" -f -p 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=home
+          "$BT/apksigner" sign --ks k.jks --ks-pass pass:android --out out/home-assistant.apk aligned.apk
+          "$BT/apksigner" verify --verbose out/home-assistant.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: home-assistant-apk
+          path: out/home-assistant.apk
